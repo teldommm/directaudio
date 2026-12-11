@@ -135,6 +135,7 @@ struct directaudio_stream
      * written_frames / getbuf_last / tmp_buffer) are reused for the capture ring
      * with the producer/consumer roles inverted, exactly as winecoreaudio does. */
     int in_capture;      /* registered with the shared input */
+    BOOL capture_packet_pending; /* pin the oldest packet until the client consumes it */
     double cap_rs_pos;   /* fractional resample read position (client rate != 48k) */
 
     /* measurement */
@@ -355,6 +356,7 @@ static aaudio_format_t fmt_to_aaudio(const WAVEFORMATEX *fmt)
 struct directaudio_mixer
 {
     pthread_mutex_t lock;
+    pthread_mutex_t control_lock; /* serializes tuning and stream promotion */
     AAudioStream *aq;
     struct directaudio_stream *voices[MIX_MAX_VOICES];
     int nvoices;
@@ -364,12 +366,14 @@ struct directaudio_mixer
     BOOL decay;
     int32_t max_buf_frames, target_buf_frames;
     int32_t target_ms;    /* ms form of the target, rounded to a burst at open */
+    int32_t active_max_buf_frames;
+    int32_t buffer_frames;
     int32_t last_xrun;
     int reopen_running;   /* a reopen worker thread is active */
     int reopen_redo;      /* a reopen was requested; consumed by the worker */
     unsigned int cb_count;
 
-    /* --- data-callback watchdog (see mixer_watchdog) --------------------------
+    /* --- data-callback watchdog (see mixer_tick) --------------------------
      * A rapid background/foreground cycle starves the in-process AAudio stream;
      * AudioTrack then hits its "disabled due to previous underrun" path and the
      * data callback NEVER resumes. No error callback fires for this, so the
@@ -378,8 +382,9 @@ struct directaudio_mixer
     UINT64 last_cb_ns;        /* monotonic ns of the most recent data callback */
     UINT64 wd_last_tick_ns;   /* monotonic ns of the previous watchdog tick */
     unsigned int wd_last_cb;  /* cb_count observed at the previous tick */
+    unsigned int log_last_cb;
 
-    /* --- adaptive decay (see mixer_cb) ---------------------------------------
+    /* --- adaptive decay (see mixer_update_buffer) ---------------------------
      * Adaptive growth is one-way: the buffer climbs a burst per xrun and nothing
      * ever gives it back, so a single rough patch - a loading screen, a shader
      * compile, a route change - taxes latency for the rest of the session. These
@@ -442,6 +447,7 @@ static UINT64 da_rt_mtime;           /* last-seen mtime (ns), 0 = never read    
 static int    da_rt_ms    = -1;      /* live buffer override (ms), -1 = unset   */
 static int    da_rt_maxms = -1;      /* live growth ceiling (ms),  -1 = unset   */
 static int    da_rt_perf  = -1;      /* live perf mode 0/1/2,      -1 = unset   */
+static pthread_mutex_t da_rt_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Verbose logging in a RELEASE build. The diagnostics build stays the place for
  * per-call tracing, but a field report should not require shipping someone a
@@ -455,7 +461,11 @@ static inline UINT64 da_now_ns(void)
     return (UINT64)ts.tv_sec * 1000000000ull + (UINT64)ts.tv_nsec;
 }
 
-static struct directaudio_mixer g_mixer = { PTHREAD_MUTEX_INITIALIZER };
+static struct directaudio_mixer g_mixer =
+{
+    .lock = PTHREAD_MUTEX_INITIALIZER,
+    .control_lock = PTHREAD_MUTEX_INITIALIZER,
+};
 
 /* one source sample of channel c -> float in [-1,1] */
 static inline float samp_to_float(const struct directaudio_stream *v, const BYTE *frame, int c)
@@ -507,6 +517,11 @@ static inline void voice_frame_stereo(struct directaudio_stream *v, UINT32 idx,
     int ch = v->fmt->nChannels, c;
     float s[8];
 
+    if (!ch)
+    {
+        *L = *R = 0.0f;
+        return;
+    }
     if (ch > 8) ch = 8;
     for (c = 0; c < ch; c++)
     {
@@ -520,7 +535,7 @@ static inline void voice_frame_stereo(struct directaudio_stream *v, UINT32 idx,
 /* sum one voice into the stereo float mix buffer (out holds numFrames*2 floats) */
 static void mix_voice(struct directaudio_stream *v, float *out, int32_t numFrames)
 {
-    pthread_mutex_lock(&v->lock);
+    if (pthread_mutex_trylock(&v->lock)) return;
 
     if (!v->playing || v->held_frames == 0)
     {
@@ -580,13 +595,20 @@ static aaudio_data_callback_result_t mixer_cb(AAudioStream *aq, void *user,
     struct directaudio_mixer *mx = user;
     float *out = audioData;
     int32_t i, n2 = numFrames * MIX_OUT_CHANNELS;
-    UINT64 now;
 
     memset(out, 0, (size_t)n2 * sizeof(float));
 
-    pthread_mutex_lock(&mx->lock);
+    if (pthread_mutex_trylock(&mx->lock)) return AAUDIO_CALLBACK_RESULT_CONTINUE;
+    /* Check ownership under the same lock used to publish the replacement. */
+    if (aq != mx->aq)
+    {
+        pthread_mutex_unlock(&mx->lock);
+        return AAUDIO_CALLBACK_RESULT_CONTINUE;
+    }
     for (i = 0; i < mx->nvoices; i++)
         mix_voice(mx->voices[i], out, numFrames);
+    mx->last_cb_ns = da_now_ns();
+    mx->cb_count++;
     pthread_mutex_unlock(&mx->lock);
 
     /* Soft knee instead of a hard clip. Two things push the mix past full scale:
@@ -614,53 +636,13 @@ static aaudio_data_callback_result_t mixer_cb(AAudioStream *aq, void *user,
         }
     }
 
-    /* Everything past this point is bookkeeping on state the MIXER owns - liveness,
-     * xrun baseline, buffer sizing - and only the live stream may touch it. A stream
-     * that is no longer mx->aq still gets a callback or two: the outgoing one during
-     * a rebuild (it is destroyed after the new one is promoted) and the incoming one
-     * before promotion. Letting those through had the dying stream resize ITSELF and
-     * stamp the shared timers - device-proven 2026-08-14, where every rebuild logged
-     * "grow: 192 -> 384" from the old callback thread while the new stream's own
-     * heartbeats reported buf=192, and the new stream's first decay was pushed out by
-     * the quiet period. mixer_error_cb has carried this same guard from the start.
-     *
-     * Mixing above is deliberately NOT skipped: the outgoing stream keeps being fed
-     * until it is closed, so the handover stays silent.
-     *
-     * mx->aq is NULL for the very first open (it is assigned after requestStart), so
-     * a null current stream means "nothing promoted yet" and must not skip. */
-    {
-        AAudioStream *cur = __atomic_load_n(&mx->aq, __ATOMIC_SEQ_CST);
+    return AAUDIO_CALLBACK_RESULT_CONTINUE;
+}
 
-        if (cur && aq != cur)
-            return AAUDIO_CALLBACK_RESULT_CONTINUE;
-    }
-
-    /* Liveness for the watchdog. This MUST be unconditional - it used to be
-     * folded into the TRACE_ON() test below, so with tracing off it never
-     * advanced and a dead callback was indistinguishable from a live one. */
-    now = da_now_ns();
-    {
-        UINT64 prev = __atomic_exchange_n(&mx->last_cb_ns, now, __ATOMIC_SEQ_CST);
-
-        /* Coming back from a suspension (app backgrounded => guest SIGSTOPped),
-         * the xrun counter has jumped by however long we were frozen. Those are
-         * not a timing signal, so re-baseline instead of growing: otherwise a
-         * few background/foreground cycles inflate the buffer permanently
-         * (observed: 192 -> 5568 frames, 4 ms -> 116 ms, and growth never shrinks). */
-        if (prev && now - prev > DA_FREEZE_GAP_NS)
-        {
-            mx->last_xrun = AAudioStream_getXRunCount(aq);
-            /* The frozen wall-clock is not evidence of calm - no audio ran during
-             * it - so restart the quiet timer and make the guest earn a step down
-             * again. Only last_xrun_ns: writing last_decay_ns here would forge a
-             * decay step that never happened and hand the next few underruns to
-             * the punishment branch below. */
-            mx->last_xrun_ns = now;
-        }
-    }
-    __atomic_add_fetch(&mx->cb_count, 1, __ATOMIC_SEQ_CST);
-
+/* Called by the guest timer with control_lock held. The data callback does not
+ * take that lock and can continue mixing while AAudio adjusts the buffer. */
+static void mixer_update_buffer(struct directaudio_mixer *mx, AAudioStream *aq, UINT64 now)
+{
     /* Adaptive: grow the single output's buffer by a burst on each xrun climb,
      * capped at max_buf_frames (or capacity). One output = one xrun source. */
     if (mx->adaptive)
@@ -669,14 +651,23 @@ static aaudio_data_callback_result_t mixer_cb(AAudioStream *aq, void *user,
         int32_t burst = AAudioStream_getFramesPerBurst(aq);
         int32_t cur = AAudioStream_getBufferSizeInFrames(aq);
 
+        if (xruns < 0 || cur <= 0) return;
+        __atomic_store_n(&mx->buffer_frames, cur, __ATOMIC_RELAXED);
+
         if (xruns > mx->last_xrun)
         {
             int32_t cap = AAudioStream_getBufferCapacityInFrames(aq);
-            int32_t want = cur + (burst > 0 ? burst : 1);
+            int32_t step = burst > 0 ? burst : 1;
+            int32_t want = cap > cur ? cur + min(step, cap - cur) : cur;
 
-            if (mx->max_buf_frames > 0 && want > mx->max_buf_frames) want = mx->max_buf_frames;
-            if (want > cap) want = cap;
-            if (want > cur) AAudioStream_setBufferSizeInFrames(aq, want);
+            if (mx->active_max_buf_frames > 0)
+                want = max(cur, min(want, mx->active_max_buf_frames));
+            if (want > cur)
+            {
+                int32_t actual = AAudioStream_setBufferSizeInFrames(aq, want);
+                want = actual > 0 ? actual : cur;
+                __atomic_store_n(&mx->buffer_frames, want, __ATOMIC_RELAXED);
+            }
 
             /* An xrun landing right after a step down says that step went below
              * what this title can hold here. Remember the level we had to come
@@ -691,7 +682,7 @@ static aaudio_data_callback_result_t mixer_cb(AAudioStream *aq, void *user,
                 {
                     mx->decay_floor = want;
                     DA_EVENT("decay floor: %d frames (%d ms) - not probing below it",
-                             want, want * 1000 / MIX_OUT_RATE);
+                             want, (int)((int64_t)want * 1000 / MIX_OUT_RATE));
                 }
                 if (mx->decay_backoff < da_max_backoff) mx->decay_backoff *= 2;
             }
@@ -719,26 +710,16 @@ static aaudio_data_callback_result_t mixer_cb(AAudioStream *aq, void *user,
                 if (want < floor) want = floor;
                 if (want < cur)
                 {
-                    AAudioStream_setBufferSizeInFrames(aq, want);
+                    int32_t actual = AAudioStream_setBufferSizeInFrames(aq, want);
+                    if (actual <= 0 || actual >= cur) return;
+                    __atomic_store_n(&mx->buffer_frames, actual, __ATOMIC_RELAXED);
                     mx->last_decay_ns = now;
-                    TRACE("decay: buf %d -> %d frames (floor %d)\n", cur, want, floor);
-                    DA_LOG("decay: buf %d -> %d frames (floor %d)", cur, want, floor);
+                    TRACE("decay: buf %d -> %d frames (floor %d)\n", cur, actual, floor);
+                    DA_LOG("decay: buf %d -> %d frames (floor %d)", cur, actual, floor);
                 }
             }
         }
     }
-
-    if (TRACE_ON(directaudio) && !(mx->cb_count % 1000))
-        TRACE("mix hb: cb=%u voices=%d buf=%d cap=%d xruns=%d\n", mx->cb_count, mx->nvoices,
-              AAudioStream_getBufferSizeInFrames(aq), AAudioStream_getBufferCapacityInFrames(aq),
-              AAudioStream_getXRunCount(aq));
-
-    if (da_log && !(mx->cb_count % 1000))
-        DA_EVENT("hb: cb=%u voices=%d buf=%d cap=%d xruns=%d", mx->cb_count, mx->nvoices,
-                 AAudioStream_getBufferSizeInFrames(aq), AAudioStream_getBufferCapacityInFrames(aq),
-                 AAudioStream_getXRunCount(aq));
-
-    return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
 
 static void *mixer_reopen_thread(void *user);
@@ -791,25 +772,6 @@ static void mixer_error_cb(AAudioStream *aq, void *user, aaudio_result_t error)
     mixer_request_reopen(mx, "stream error");
 }
 
-/* Overlay any live runtime overrides onto the mixer's config. Called at the top
- * of every open (first open AND each reopen), so a mailbox change takes effect
- * the next time the stream is built. An ms buffer wins over a frame count (as it
- * does for the launch env), so clear target_buf_frames when ms is set. */
-static void da_apply_runtime_overrides(struct directaudio_mixer *mx)
-{
-    if (da_rt_ms   >= 0) { mx->target_ms = da_rt_ms; mx->target_buf_frames = 0; }
-    if (da_rt_maxms > 0)   mx->max_buf_frames = da_rt_maxms * MIX_OUT_RATE / 1000;
-    /* PERF is 0/1/2 in the file but an AAudio ENUM (NONE=10 / POWER_SAVING=11 /
-     * LOW_LATENCY=12) on the stream - map it exactly as read_config_from_env does.
-     * Setting the raw 0/1/2 opens the stream with an INVALID performance mode, which
-     * stalls the data callback: DEVICE-PROVEN 2026-08-14 a `PERF=0` mailbox write set
-     * perf=0 and every reopen after it stalled -> watchdog reopen loop -> dead audio. */
-    if      (da_rt_perf == 0) mx->perf = AAUDIO_PERFORMANCE_MODE_NONE;
-    else if (da_rt_perf == 1) mx->perf = AAUDIO_PERFORMANCE_MODE_LOW_LATENCY;
-    else if (da_rt_perf == 2) mx->perf = AAUDIO_PERFORMANCE_MODE_POWER_SAVING;
-    /* da_rt_perf == -1: unset, keep the launch perf */
-}
-
 /* Parse the KEY=VALUE mailbox file into the override globals. Values <=0 (or out
  * of range for perf) clear the override, so removing a line reverts to launch
  * config. Tiny + only run when the file actually changed. */
@@ -822,6 +784,7 @@ static void da_read_runtime_file(void)
     /* Reset on every successful read so a key ABSENT from the file reverts to the
      * launch config, rather than a stale override persisting (e.g. a later MS-only
      * write must drop a previous PERF, not keep applying it on every reopen). */
+    pthread_mutex_lock(&da_rt_lock);
     da_rt_ms = da_rt_maxms = da_rt_perf = -1;
     while (fgets(line, sizeof(line), f))
     {
@@ -836,6 +799,7 @@ static void da_read_runtime_file(void)
         else if (!strcmp(line, "PERF"))  da_rt_perf  = (v >= 0 && v <= 2) ? v : -1;
     }
     fclose(f);
+    pthread_mutex_unlock(&da_rt_lock);
 }
 
 /* The mailbox watcher: a lazy 1 s poll, OFF the real-time audio path. 99.9% of
@@ -860,9 +824,8 @@ static void *da_config_watch_thread(void *unused)
         da_read_runtime_file();
         DA_EVENT("runtime: reload ms=%d maxms=%d perf=%d", da_rt_ms, da_rt_maxms, da_rt_perf);
 
-        /* Live-apply only if a stream is up; otherwise the overrides land at the
-         * next open. The reopen worker rebuilds off the audio thread (~77 ms,
-         * inaudible), reading the fields da_apply_runtime_overrides just set. */
+        /* Apply the new settings on the next open, or schedule a reopen if the
+         * output is already active. */
         if (__atomic_load_n(&g_mixer.aq, __ATOMIC_SEQ_CST))
             mixer_request_reopen(&g_mixer, "runtime config change");
     }
@@ -870,13 +833,25 @@ static void *da_config_watch_thread(void *unused)
 }
 
 /* open the one shared AAudio output: 48 kHz / float / stereo */
-static aaudio_result_t mixer_open_stream(struct directaudio_mixer *mx, AAudioStream **out)
+static aaudio_result_t mixer_open_stream(struct directaudio_mixer *mx, AAudioStream **out,
+                                          int32_t *max_frames)
 {
     AAudioStreamBuilder *builder = NULL;
     AAudioStream *aq = NULL;
     aaudio_result_t r;
+    aaudio_performance_mode_t perf = mx->perf;
+    int32_t target_ms = mx->target_ms;
+    int32_t target_frames = mx->target_buf_frames;
 
-    da_apply_runtime_overrides(mx);   /* live mailbox overrides win over launch config */
+    *max_frames = mx->max_buf_frames;
+    pthread_mutex_lock(&da_rt_lock);
+    if (da_rt_ms > 0) target_ms = da_rt_ms;
+    if (da_rt_maxms > 0)
+        *max_frames = min((int64_t)INT32_MAX, (int64_t)da_rt_maxms * MIX_OUT_RATE / 1000);
+    if      (da_rt_perf == 0) perf = AAUDIO_PERFORMANCE_MODE_NONE;
+    else if (da_rt_perf == 1) perf = AAUDIO_PERFORMANCE_MODE_LOW_LATENCY;
+    else if (da_rt_perf == 2) perf = AAUDIO_PERFORMANCE_MODE_POWER_SAVING;
+    pthread_mutex_unlock(&da_rt_lock);
     r = AAudio_createStreamBuilder(&builder);
     if (r != AAUDIO_OK || !builder)
         return r != AAUDIO_OK ? r : AAUDIO_ERROR_NO_MEMORY;
@@ -887,7 +862,7 @@ static aaudio_result_t mixer_open_stream(struct directaudio_mixer *mx, AAudioStr
      * which is exactly why the open log below reports what was actually granted
      * rather than what was requested. */
     AAudioStreamBuilder_setSharingMode(builder, mx->share);
-    AAudioStreamBuilder_setPerformanceMode(builder, mx->perf);
+    AAudioStreamBuilder_setPerformanceMode(builder, perf);
     /* API 28+ only: the weak ref (declared near the AAudio.h include) stays NULL
      * on older libaaudio so the .so still loads; tag output as game audio so
      * AAudio prefers the low-latency route. */
@@ -903,8 +878,7 @@ static aaudio_result_t mixer_open_stream(struct directaudio_mixer *mx, AAudioStr
      * output = far fewer xruns than N per-stream outputs, so a moderate initial
      * buffer stays low-latency. WINLITE_AUDIO_DIRECT_MBF/_BF override. */
     {
-        int32_t cap_req = mx->max_buf_frames > 0 ? mx->max_buf_frames
-                                                 : DA_DEFAULT_MAX_MS * MIX_OUT_RATE / 1000;
+        int32_t cap_req = *max_frames > 0 ? *max_frames : DA_DEFAULT_MAX_MS * MIX_OUT_RATE / 1000;
         if (cap_req > 0)
             AAudioStreamBuilder_setBufferCapacityInFrames(builder, cap_req);
     }
@@ -914,17 +888,25 @@ static aaudio_result_t mixer_open_stream(struct directaudio_mixer *mx, AAudioStr
     if (r != AAUDIO_OK || !aq)
         return r != AAUDIO_OK ? r : AAUDIO_ERROR_INTERNAL;
 
+    if (AAudioStream_getSampleRate(aq) != MIX_OUT_RATE ||
+        AAudioStream_getChannelCount(aq) != MIX_OUT_CHANNELS ||
+        AAudioStream_getFormat(aq) != AAUDIO_FORMAT_PCM_FLOAT)
+    {
+        AAudioStream_close(aq);
+        return AAUDIO_ERROR_INVALID_FORMAT;
+    }
+
     {
         int32_t cap = AAudioStream_getBufferCapacityInFrames(aq);
         int32_t burst = AAudioStream_getFramesPerBurst(aq);
-        int32_t want;
+        int64_t want;
 
         /* An explicit frame count wins only when no ms value was given; the ms form
          * is what a person sets by hand, the frame form is what a host preset
          * writes. With neither, fall back to the shipping default - also in ms, so
          * it lands on a burst boundary on hardware whose burst is not ours. */
-        if (mx->target_buf_frames > 0 && mx->target_ms <= 0)
-            want = mx->target_buf_frames;
+        if (target_frames > 0 && target_ms <= 0)
+            want = target_frames;
         else
         {
             /* A latency in ms only becomes a real size once the stream is open and
@@ -933,12 +915,12 @@ static aaudio_result_t mixer_open_stream(struct directaudio_mixer *mx, AAudioStr
              * burst) so the request is a size the stream can actually hold - asking
              * for 5 ms on a 4 ms-burst device means 8 ms, and it is better to say so
              * in the log than to have decay chase a size that does not exist. */
-            int32_t ms = mx->target_ms > 0 ? mx->target_ms : DA_DEFAULT_MS;
+            int32_t ms = target_ms > 0 ? target_ms : DA_DEFAULT_MS;
 
-            want = ms * MIX_OUT_RATE / 1000;
+            want = (int64_t)ms * MIX_OUT_RATE / 1000;
             if (burst > 0)
             {
-                int32_t n = (want + burst - 1) / burst;
+                int64_t n = (want + burst - 1) / burst;
                 want = (n < 1 ? 1 : n) * burst;
             }
         }
@@ -947,25 +929,6 @@ static aaudio_result_t mixer_open_stream(struct directaudio_mixer *mx, AAudioStr
         if (want > 0)
             AAudioStream_setBufferSizeInFrames(aq, want);
     }
-    mx->last_xrun = AAudioStream_getXRunCount(aq);
-
-    /* Decay baseline for THIS stream. Read back rather than reusing `want`: AAudio
-     * rounds the request to a burst multiple, and the floor has to be a size the
-     * stream can actually be set to or decay would chase a value it never reaches.
-     * A rebuild (route change, watchdog) re-runs this, which is why a recovered
-     * stream starts low again instead of inheriting the old stream's growth. */
-    mx->base_buf_frames = AAudioStream_getBufferSizeInFrames(aq);
-    mx->decay_floor = 0;
-    mx->decay_backoff = 1;
-    mx->last_xrun_ns = da_now_ns();
-    /* 0, NOT the open time. Seeding this with "now" made every underrun in the
-     * first DA_DECAY_PUNISH_NS look like the aftermath of a step down that had
-     * never been taken - and a title's loading screen underruns land in exactly
-     * that window. DEVICE-PROVEN 2026-08-14: DiRT 3 logged two "decay floor"
-     * lines 0.13 s and 3 s after open, pinning the floor at its startup buffer
-     * and disabling decay for the whole session. */
-    mx->last_decay_ns = 0;
-
     /* One line per stream open, so a user who set a latency by hand can confirm
      * what the device actually granted instead of guessing. The buffer is the
      * part we control; AudioFlinger adds its own output latency on top (~21 ms on
@@ -976,7 +939,8 @@ static aaudio_result_t mixer_open_stream(struct directaudio_mixer *mx, AAudioStr
      * SHARED=1.) Device-checked 2026-08-14: this device refuses EXCLUSIVE. */
     DA_EVENT("open: buffer %d frames (%d ms) burst %d cap %d perf %d sharing req=%d got=%d"
              " period %d ms - device adds its own output latency",
-             mx->base_buf_frames, mx->base_buf_frames * 1000 / MIX_OUT_RATE,
+             AAudioStream_getBufferSizeInFrames(aq),
+             (int)((int64_t)AAudioStream_getBufferSizeInFrames(aq) * 1000 / MIX_OUT_RATE),
              AAudioStream_getFramesPerBurst(aq), AAudioStream_getBufferCapacityInFrames(aq),
              AAudioStream_getPerformanceMode(aq), mx->share, AAudioStream_getSharingMode(aq),
              (int)(def_period / 10000));
@@ -988,15 +952,31 @@ static aaudio_result_t mixer_open_stream(struct directaudio_mixer *mx, AAudioStr
         return r;
     }
 
-    TRACE("mixer open: 48000/float/2ch perf=%d burst=%d buf=%d cap=%d\n", mx->perf,
+    TRACE("mixer open: 48000/float/2ch perf=%d burst=%d buf=%d cap=%d\n", perf,
           AAudioStream_getFramesPerBurst(aq), AAudioStream_getBufferSizeInFrames(aq),
           AAudioStream_getBufferCapacityInFrames(aq));
 
-    __atomic_store_n(&mx->last_cb_ns, da_now_ns(), __ATOMIC_SEQ_CST);
-    mx->wd_last_tick_ns = 0;   /* re-baseline the watchdog against the new stream */
-
     *out = aq;
     return AAUDIO_OK;
+}
+
+/* Called with both mixer locks held after the replacement has started. */
+static void mixer_promote_stream(struct directaudio_mixer *mx, AAudioStream *aq, int32_t max_frames)
+{
+    UINT64 now = da_now_ns();
+
+    mx->active_max_buf_frames = max_frames;
+    mx->base_buf_frames = AAudioStream_getBufferSizeInFrames(aq);
+    __atomic_store_n(&mx->buffer_frames, mx->base_buf_frames, __ATOMIC_RELAXED);
+    mx->last_xrun = AAudioStream_getXRunCount(aq);
+    mx->last_xrun_ns = now;
+    mx->last_decay_ns = 0;
+    mx->decay_floor = 0;
+    mx->decay_backoff = 1;
+    mx->last_cb_ns = now;
+    mx->wd_last_tick_ns = now;
+    mx->wd_last_cb = mx->cb_count;
+    __atomic_store_n(&mx->aq, aq, __ATOMIC_SEQ_CST);
 }
 
 static void *mixer_reopen_thread(void *user)
@@ -1007,17 +987,20 @@ static void *mixer_reopen_thread(void *user)
     {
         AAudioStream *old = NULL, *neu = NULL;
         int expected = 0;
+        int32_t max_frames;
 
         /* Consume the pending request BEFORE the work, so a request that arrives
          * during this pass re-sets the flag and we loop again below. */
         __atomic_store_n(&mx->reopen_redo, 0, __ATOMIC_SEQ_CST);
 
-        if (mixer_open_stream(mx, &neu) == AAUDIO_OK)
+        if (mixer_open_stream(mx, &neu, &max_frames) == AAUDIO_OK)
         {
+            pthread_mutex_lock(&mx->control_lock);
             pthread_mutex_lock(&mx->lock);
             old = mx->aq;
-            __atomic_store_n(&mx->aq, neu, __ATOMIC_SEQ_CST);
+            mixer_promote_stream(mx, neu, max_frames);
             pthread_mutex_unlock(&mx->lock);
+            pthread_mutex_unlock(&mx->control_lock);
         }
         else
             WARN("mixer reopen failed; keeping old stream\n");
@@ -1058,6 +1041,10 @@ static void *mixer_reopen_thread(void *user)
 static aaudio_result_t mixer_ensure_open(struct directaudio_mixer *mx,
                                          const struct directaudio_stream *cfg)
 {
+    AAudioStream *aq;
+    aaudio_result_t result;
+    int32_t max_frames;
+
     if (mx->aq)
         return AAUDIO_OK;
     mx->perf = cfg->aa_perf;
@@ -1069,14 +1056,18 @@ static aaudio_result_t mixer_ensure_open(struct directaudio_mixer *mx,
     mx->target_ms = cfg->target_ms;
     /* The ceiling needs no burst rounding - it only clamps growth and sizes the
      * capacity request, both of which happen in whole frames. */
-    if (cfg->max_ms > 0) mx->max_buf_frames = cfg->max_ms * MIX_OUT_RATE / 1000;
-    return mixer_open_stream(mx, &mx->aq);
+    if (cfg->max_ms > 0)
+        mx->max_buf_frames = min((int64_t)INT32_MAX, (int64_t)cfg->max_ms * MIX_OUT_RATE / 1000);
+    result = mixer_open_stream(mx, &aq, &max_frames);
+    if (result == AAUDIO_OK) mixer_promote_stream(mx, aq, max_frames);
+    return result;
 }
 
 static aaudio_result_t mixer_add_voice(struct directaudio_mixer *mx, struct directaudio_stream *v)
 {
     aaudio_result_t r;
 
+    pthread_mutex_lock(&mx->control_lock);
     pthread_mutex_lock(&mx->lock);
     r = mixer_ensure_open(mx, v);
     if (r == AAUDIO_OK)
@@ -1091,6 +1082,7 @@ static aaudio_result_t mixer_add_voice(struct directaudio_mixer *mx, struct dire
             r = AAUDIO_ERROR_NO_MEMORY;
     }
     pthread_mutex_unlock(&mx->lock);
+    pthread_mutex_unlock(&mx->control_lock);
     return r;
 }
 
@@ -1197,11 +1189,13 @@ static int env_pos(const char *name, int fallback)
 struct directaudio_capture
 {
     pthread_mutex_t lock;
+    pthread_mutex_t control_lock;     /* serializes open/start/stop/close */
     AAudioStream *aq;                 /* the one AAudio INPUT stream */
     struct directaudio_stream *voices[MIX_MAX_VOICES];
     int nvoices;
     aaudio_performance_mode_t perf;
-    int started;                      /* requestStart issued on the current stream */
+    int running_voices;               /* clients that have called Start */
+    REFERENCE_TIME buffer_latency;
 
     /* Actual granted input geometry, read back after open. We ask for
      * 48 kHz / float / stereo but honour whatever AAudio hands us (a mono mic, a
@@ -1213,11 +1207,12 @@ struct directaudio_capture
 
     /* single-flight reopen, identical contract to the mixer's */
     int reopen_running, reopen_redo;
-
-    unsigned int cb_count;
-    UINT64 last_cb_ns;
 };
-static struct directaudio_capture g_capture = { PTHREAD_MUTEX_INITIALIZER };
+static struct directaudio_capture g_capture =
+{
+    .lock = PTHREAD_MUTEX_INITIALIZER,
+    .control_lock = PTHREAD_MUTEX_INITIALIZER,
+};
 
 /* one float sample in [-1,1] -> the voice's client sample format at (frame, c) */
 static inline void samp_from_float(const struct directaudio_stream *v, BYTE *frame, int c, float val)
@@ -1289,15 +1284,15 @@ static inline void capture_in_frame(const struct directaudio_capture *cap, const
  * cap->in_rate to the voice's client rate with a carried fractional position
  * (a straight copy when they match, which is the mix-format path Steam voice
  * uses), folds channels, and writes the client sample format. On overrun (the
- * guest is not draining) the oldest frame is dropped, the standard WASAPI capture
- * behaviour. Called from the input callback with cap->lock held; takes v->lock. */
+ * guest is not draining), drop the oldest frame unless the client holds it.
+ * Called with cap->lock held. */
 static void capture_fill_voice(struct directaudio_capture *cap, struct directaudio_stream *v,
                                const void *buf, int32_t frames)
 {
     double ratio;
     UINT32 bs, ba;
 
-    pthread_mutex_lock(&v->lock);
+    if (pthread_mutex_trylock(&v->lock)) return;
 
     if (!v->playing || !v->local_buffer || !(bs = v->bufsize_frames))
     {
@@ -1318,11 +1313,14 @@ static void capture_fill_voice(struct directaudio_capture *cap, struct directaud
         if (i0 + 1 < (UINT32)frames) capture_in_frame(cap, buf, i0 + 1, &L1, &R1);
         else { L1 = L0; R1 = R0; }
 
-        capture_put_frame(v, dst, (float)(L0 + (L1 - L0) * frac), (float)(R0 + (R1 - R0) * frac));
-
-        v->wri_offs_frames = (v->wri_offs_frames + 1) % bs;
-        if (v->held_frames < bs) v->held_frames++;
-        else v->lcl_offs_frames = (v->lcl_offs_frames + 1) % bs;   /* overrun: drop oldest */
+        /* A full ring cannot overwrite a packet the client still owns. */
+        if (v->held_frames < bs || !v->capture_packet_pending)
+        {
+            capture_put_frame(v, dst, (float)(L0 + (L1 - L0) * frac), (float)(R0 + (R1 - R0) * frac));
+            v->wri_offs_frames = (v->wri_offs_frames + 1) % bs;
+            if (v->held_frames < bs) v->held_frames++;
+            else v->lcl_offs_frames = (v->lcl_offs_frames + 1) % bs;
+        }
 
         v->cap_rs_pos += ratio;
     }
@@ -1338,18 +1336,12 @@ static aaudio_data_callback_result_t capture_cb(AAudioStream *aq, void *user,
     struct directaudio_capture *cap = user;
     int i;
 
-    __atomic_store_n(&cap->last_cb_ns, da_now_ns(), __ATOMIC_SEQ_CST);
-    __atomic_add_fetch(&cap->cb_count, 1, __ATOMIC_SEQ_CST);
-
-    /* Ignore blocks from a stream that is no longer current: the OLD input while a
-     * reopen tears it down (it keeps running until requestStop). It must not write
-     * into a voice ring the new stream also feeds. Same guard the mixer uses. */
+    if (pthread_mutex_trylock(&cap->lock)) return AAUDIO_CALLBACK_RESULT_CONTINUE;
+    if (aq != cap->aq)
     {
-        AAudioStream *cur = __atomic_load_n(&cap->aq, __ATOMIC_SEQ_CST);
-        if (cur && aq != cur) return AAUDIO_CALLBACK_RESULT_CONTINUE;
+        pthread_mutex_unlock(&cap->lock);
+        return AAUDIO_CALLBACK_RESULT_CONTINUE;
     }
-
-    pthread_mutex_lock(&cap->lock);
     for (i = 0; i < cap->nvoices; i++)
         capture_fill_voice(cap, cap->voices[i], audioData, numFrames);
     pthread_mutex_unlock(&cap->lock);
@@ -1405,7 +1397,6 @@ static aaudio_result_t capture_open_stream(struct directaudio_capture *cap, AAud
              cap->perf, AAudioStream_getSampleRate(aq), AAudioStream_getChannelCount(aq),
              AAudioStream_getFormat(aq));
 
-    __atomic_store_n(&cap->last_cb_ns, da_now_ns(), __ATOMIC_SEQ_CST);
     *out = aq;
     return AAUDIO_OK;
 }
@@ -1420,51 +1411,71 @@ static void capture_note_geometry(struct directaudio_capture *cap, AAudioStream 
     if (cap->in_channels <= 0) cap->in_channels = MIX_OUT_CHANNELS;
 }
 
+/* These helpers require control_lock. The data callback only takes lock, so
+ * AAudio operations that wait for a callback must happen outside that lock. */
+static aaudio_result_t capture_prepare_stream(struct directaudio_capture *cap)
+{
+    AAudioStream *aq;
+    aaudio_result_t result;
+    int32_t frames;
+
+    if (cap->aq) return AAUDIO_OK;
+    result = capture_open_stream(cap, &aq);
+    if (result != AAUDIO_OK) return result;
+
+    frames = AAudioStream_getBufferSizeInFrames(aq);
+    pthread_mutex_lock(&cap->lock);
+    capture_note_geometry(cap, aq);
+    cap->buffer_latency = frames > 0 ? (REFERENCE_TIME)frames * 10000000 / cap->in_rate : 0;
+    __atomic_store_n(&cap->aq, aq, __ATOMIC_SEQ_CST);
+    pthread_mutex_unlock(&cap->lock);
+    return AAUDIO_OK;
+}
+
+static void capture_close_stream(struct directaudio_capture *cap)
+{
+    AAudioStream *aq = cap->aq;
+
+    if (!aq) return;
+    pthread_mutex_lock(&cap->lock);
+    __atomic_store_n(&cap->aq, NULL, __ATOMIC_SEQ_CST);
+    cap->buffer_latency = 0;
+    pthread_mutex_unlock(&cap->lock);
+
+    AAudioStream_requestStop(aq);
+    AAudioStream_close(aq);
+}
+
+static aaudio_result_t capture_start_stream(struct directaudio_capture *cap)
+{
+    aaudio_result_t result = capture_prepare_stream(cap);
+
+    if (result == AAUDIO_OK)
+    {
+        result = AAudioStream_requestStart(cap->aq);
+        if (result != AAUDIO_OK) capture_close_stream(cap);
+    }
+    return result;
+}
+
 static void *capture_reopen_thread(void *user)
 {
     struct directaudio_capture *cap = user;
 
     for (;;)
     {
-        AAudioStream *old = NULL, *neu = NULL;
-        int expected = 0, want_start;
+        int expected = 0;
 
         __atomic_store_n(&cap->reopen_redo, 0, __ATOMIC_SEQ_CST);
 
-        pthread_mutex_lock(&cap->lock);
-        want_start = cap->started;   /* if the mic was live, bring the new one up too */
-        pthread_mutex_unlock(&cap->lock);
-
-        if (capture_open_stream(cap, &neu) == AAUDIO_OK)
+        pthread_mutex_lock(&cap->control_lock);
+        capture_close_stream(cap);
+        if (cap->running_voices || cap->nvoices)
         {
-            pthread_mutex_lock(&cap->lock);
-            old = cap->aq;
-            capture_note_geometry(cap, neu);
-            __atomic_store_n(&cap->aq, neu, __ATOMIC_SEQ_CST);
-            cap->started = 0;
-            pthread_mutex_unlock(&cap->lock);
-
-            if (want_start)
-            {
-                if (AAudioStream_requestStart(neu) == AAUDIO_OK)
-                {
-                    pthread_mutex_lock(&cap->lock);
-                    cap->started = 1;
-                    pthread_mutex_unlock(&cap->lock);
-                }
-                else WARN("capture reopen: requestStart failed\n");
-            }
+            aaudio_result_t result = cap->running_voices ? capture_start_stream(cap) : capture_prepare_stream(cap);
+            if (result != AAUDIO_OK) WARN("capture reopen failed: %d\n", result);
         }
-        else WARN("capture reopen failed; keeping old stream\n");
-
-        /* close() blocks until the old stream's in-flight callback returns; do it
-         * outside the lock so that callback (which takes cap->lock) can drain. */
-        if (old)
-        {
-            AAudioStream_requestStop(old);
-            AAudioStream_close(old);
-            TRACE("reopened capture input\n");
-        }
+        pthread_mutex_unlock(&cap->control_lock);
 
         if (__atomic_load_n(&cap->reopen_redo, __ATOMIC_SEQ_CST))
         {
@@ -1505,34 +1516,77 @@ static void capture_request_reopen(struct directaudio_capture *cap, const char *
  * AUDCLNT_E_DEVICE_INVALIDATED rather than a half-registered voice. */
 static aaudio_result_t capture_add_voice(struct directaudio_capture *cap, struct directaudio_stream *v)
 {
-    aaudio_result_t r = AAUDIO_OK;
+    aaudio_result_t result;
 
-    pthread_mutex_lock(&cap->lock);
-    if (!cap->aq)
+    pthread_mutex_lock(&cap->control_lock);
+    if (!cap->aq && !cap->running_voices) cap->perf = v->aa_perf;
+    /* If a route change lost the input, the next client Start will retry it. */
+    result = cap->running_voices ? AAUDIO_OK : capture_prepare_stream(cap);
+    if (result == AAUDIO_OK)
     {
-        cap->perf = v->aa_perf;
-        r = capture_open_stream(cap, &cap->aq);
-        if (r == AAUDIO_OK) capture_note_geometry(cap, cap->aq);
-    }
-    if (r == AAUDIO_OK)
-    {
+        pthread_mutex_lock(&cap->lock);
         if (cap->nvoices < MIX_MAX_VOICES)
         {
-            v->cap_rs_pos = 0.0;
             v->in_capture = 1;
             cap->voices[cap->nvoices++] = v;
         }
-        else r = AAUDIO_ERROR_NO_MEMORY;
+        else result = AAUDIO_ERROR_NO_MEMORY;
+        pthread_mutex_unlock(&cap->lock);
     }
-    pthread_mutex_unlock(&cap->lock);
-    return r;
+    pthread_mutex_unlock(&cap->control_lock);
+    return result;
+}
+
+static HRESULT capture_start_voice(struct directaudio_capture *cap, struct directaudio_stream *v)
+{
+    HRESULT result = S_OK;
+
+    pthread_mutex_lock(&cap->control_lock);
+    pthread_mutex_lock(&v->lock);
+    if ((v->flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) && !v->event)
+        result = AUDCLNT_E_EVENTHANDLE_NOT_SET;
+    else if (v->playing)
+        result = AUDCLNT_E_NOT_STOPPED;
+    pthread_mutex_unlock(&v->lock);
+
+    if (result == S_OK)
+    {
+        if ((!cap->running_voices || !cap->aq) && capture_start_stream(cap) != AAUDIO_OK)
+            result = AUDCLNT_E_DEVICE_INVALIDATED;
+        else
+        {
+            pthread_mutex_lock(&v->lock);
+            v->playing = TRUE;
+            pthread_mutex_unlock(&v->lock);
+            cap->running_voices++;
+        }
+    }
+    pthread_mutex_unlock(&cap->control_lock);
+    return result;
+}
+
+/* Requires control_lock. A stopped client can retain its unread packets. */
+static HRESULT capture_stop_voice(struct directaudio_capture *cap, struct directaudio_stream *v)
+{
+    BOOL was_playing;
+
+    pthread_mutex_lock(&v->lock);
+    was_playing = v->playing;
+    v->playing = FALSE;
+    pthread_mutex_unlock(&v->lock);
+
+    if (!was_playing) return S_FALSE;
+    if (--cap->running_voices == 0) capture_close_stream(cap);
+    return S_OK;
 }
 
 static void capture_remove_voice(struct directaudio_capture *cap, struct directaudio_stream *v)
 {
-    AAudioStream *stop = NULL;
+    BOOL empty;
     int i;
 
+    pthread_mutex_lock(&cap->control_lock);
+    capture_stop_voice(cap, v);
     pthread_mutex_lock(&cap->lock);
     for (i = 0; i < cap->nvoices; i++)
     {
@@ -1543,52 +1597,10 @@ static void capture_remove_voice(struct directaudio_capture *cap, struct directa
         }
     }
     v->in_capture = 0;
-    /* Last voice gone: stop the mic so the OS recording indicator clears and we
-     * stop holding an input route open. Keep the stream OPEN (not closed) so the
-     * next capture client reuses it; requestStart is valid again from STOPPED.
-     * requestStop must run OUTSIDE the lock - it can wait on the callback, which
-     * takes the lock - so mark the intent here and act after unlock. */
-    if (cap->nvoices == 0 && cap->aq && cap->started)
-    {
-        stop = cap->aq;
-        cap->started = 0;
-    }
+    empty = !cap->nvoices;
     pthread_mutex_unlock(&cap->lock);
-
-    if (stop)
-    {
-        AAudioStream_requestStop(stop);
-        DA_EVENT("capture stop: no voices");
-    }
-}
-
-/* start the mic on the first Start. Called WITHOUT stream->lock held (see
- * unix_start) so the cap->lock acquisition here can never invert against the
- * callback's cap->lock -> v->lock order. */
-static void capture_ensure_started(struct directaudio_capture *cap)
-{
-    AAudioStream *aq = NULL;
-
-    pthread_mutex_lock(&cap->lock);
-    if (cap->aq && !cap->started)
-    {
-        cap->started = 1;
-        aq = cap->aq;
-    }
-    pthread_mutex_unlock(&cap->lock);
-
-    if (aq)
-    {
-        aaudio_result_t r = AAudioStream_requestStart(aq);
-        if (r != AAUDIO_OK)
-        {
-            WARN("capture requestStart failed: %d\n", r);
-            pthread_mutex_lock(&cap->lock);
-            cap->started = 0;
-            pthread_mutex_unlock(&cap->lock);
-        }
-        else DA_EVENT("capture start");
-    }
+    if (empty) capture_close_stream(cap);
+    pthread_mutex_unlock(&cap->control_lock);
 }
 
 /* Process-wide tuning, read once at DLL attach rather than per stream: the guest
@@ -1906,10 +1918,15 @@ static NTSTATUS unix_release_stream(void *args)
     struct directaudio_stream *stream = handle_get_stream(params->stream);
     SIZE_T size;
 
+    __atomic_store_n(&stream->please_quit, TRUE, __ATOMIC_SEQ_CST);
+    if (stream->in_mixer)
+        mixer_remove_voice(&g_mixer, stream);
+    if (stream->in_capture)
+        capture_remove_voice(&g_capture, stream);
+
     if (params->timer_thread)
     {
         LARGE_INTEGER timeout;
-        __atomic_store_n(&stream->please_quit, TRUE, __ATOMIC_SEQ_CST);
         /* Bound the join. A game that creates+starts+releases a transient stream
          * during init (e.g. God of War via FAudio) otherwise deadlocks its main
          * thread here on an unbounded wait -> load hangs at a black screen. If the
@@ -1925,13 +1942,6 @@ static NTSTATUS unix_release_stream(void *args)
         }
         NtClose(params->timer_thread);
     }
-
-    if (stream->in_mixer)
-        mixer_remove_voice(&g_mixer, stream);
-    /* Syncs with the input callback via cap->lock, so once it returns no callback
-     * references this voice and the ring below can be freed safely. */
-    if (stream->in_capture)
-        capture_remove_voice(&g_capture, stream);
 
     if (stream->local_buffer)
     {
@@ -2093,15 +2103,22 @@ static NTSTATUS unix_get_latency(void *args)
 {
     struct get_latency_params *params = args;
     struct directaudio_stream *stream = handle_get_stream(params->stream);
-    int32_t buf_frames;
+    REFERENCE_TIME buffer_latency;
 
-    pthread_mutex_lock(&stream->lock);
-    buf_frames = g_mixer.aq ? AAudioStream_getBufferSizeInFrames(g_mixer.aq) : 0;
-    if (buf_frames < 0) buf_frames = 0;
-    /* pretend we process audio in Period chunks, so max latency includes it */
-    *params->latency = muldiv(buf_frames, 10000000, stream->fmt->nSamplesPerSec) + stream->period;
-    pthread_mutex_unlock(&stream->lock);
+    if (stream->flow == eCapture)
+    {
+        pthread_mutex_lock(&g_capture.lock);
+        buffer_latency = g_capture.buffer_latency;
+        pthread_mutex_unlock(&g_capture.lock);
+    }
+    else
+    {
+        int32_t frames = __atomic_load_n(&g_mixer.buffer_frames, __ATOMIC_RELAXED);
 
+        buffer_latency = frames > 0 ? (REFERENCE_TIME)frames * 10000000 / MIX_OUT_RATE : 0;
+    }
+
+    *params->latency = buffer_latency + stream->period;
     params->result = S_OK;
     return STATUS_SUCCESS;
 }
@@ -2127,7 +2144,12 @@ static NTSTATUS unix_start(void *args)
 {
     struct start_params *params = args;
     struct directaudio_stream *stream = handle_get_stream(params->stream);
-    BOOL start_capture = FALSE;
+
+    if (stream->flow == eCapture)
+    {
+        params->result = capture_start_voice(&g_capture, stream);
+        return STATUS_SUCCESS;
+    }
 
     pthread_mutex_lock(&stream->lock);
 
@@ -2139,17 +2161,9 @@ static NTSTATUS unix_start(void *args)
     {
         stream->playing = TRUE;
         params->result = S_OK;
-        if (stream->flow == eCapture) start_capture = TRUE;
     }
 
     pthread_mutex_unlock(&stream->lock);
-
-    /* Deferred to here, AFTER releasing stream->lock, so the cap->lock taken by
-     * capture_ensure_started never nests inside stream->lock and can never invert
-     * against the callback's cap->lock -> v(stream)->lock order. This is also what
-     * keeps the mic cold until the game actually starts recording. */
-    if (start_capture)
-        capture_ensure_started(&g_capture);
 
     return STATUS_SUCCESS;
 }
@@ -2158,6 +2172,14 @@ static NTSTATUS unix_stop(void *args)
 {
     struct stop_params *params = args;
     struct directaudio_stream *stream = handle_get_stream(params->stream);
+
+    if (stream->flow == eCapture)
+    {
+        pthread_mutex_lock(&g_capture.control_lock);
+        params->result = capture_stop_voice(&g_capture, stream);
+        pthread_mutex_unlock(&g_capture.control_lock);
+        return STATUS_SUCCESS;
+    }
 
     pthread_mutex_lock(&stream->lock);
 
@@ -2187,6 +2209,8 @@ static NTSTATUS unix_reset(void *args)
     else
     {
         stream->written_frames = 0;
+        stream->capture_packet_pending = FALSE;
+        stream->rs_pos = stream->cap_rs_pos = 0.0;
         stream->held_frames = 0;
         stream->lcl_offs_frames = 0;
         stream->wri_offs_frames = 0;
@@ -2202,42 +2226,63 @@ static NTSTATUS unix_reset(void *args)
  * the AAudio data callback stops firing after AudioTrack disables itself
  * ("disabled due to previous underrun"), leaving playing=1, the guest ring full
  * and permanent silence. Device-proven trigger: rapid background/foreground. */
-static void mixer_watchdog(struct directaudio_mixer *mx)
+static void mixer_tick(struct directaudio_mixer *mx)
 {
-    UINT64 now = da_now_ns(), last_cb, prev_tick;
-    unsigned int cb;
+    AAudioStream *aq;
+    UINT64 now, prev_tick;
+    unsigned int callbacks;
+    int voices;
+    BOOL reset, update, stalled;
 
-    if (!da_watchdog) return;                                  /* disabled by env */
-    if (!__atomic_load_n(&mx->aq, __ATOMIC_SEQ_CST)) return;   /* no output open */
-    if (!__atomic_load_n(&mx->nvoices, __ATOMIC_SEQ_CST)) return; /* nothing playing */
+    if (pthread_mutex_trylock(&mx->control_lock)) return;
+    if (pthread_mutex_trylock(&mx->lock))
+    {
+        pthread_mutex_unlock(&mx->control_lock);
+        return;
+    }
+    aq = mx->aq;
+    voices = mx->nvoices;
+    if (!aq || !voices)
+    {
+        pthread_mutex_unlock(&mx->lock);
+        pthread_mutex_unlock(&mx->control_lock);
+        return;
+    }
 
+    now = da_now_ns();
     prev_tick = mx->wd_last_tick_ns;
     mx->wd_last_tick_ns = now;
-    cb = __atomic_load_n(&mx->cb_count, __ATOMIC_SEQ_CST);
+    callbacks = mx->cb_count;
+    reset = !prev_tick || now - prev_tick > DA_FREEZE_GAP_NS;
+    update = callbacks != mx->wd_last_cb;
+    stalled = da_watchdog && !reset && !update && now - mx->last_cb_ns >= da_stall_ns;
+    if (reset || stalled) mx->last_cb_ns = now;
+    mx->wd_last_cb = callbacks;
+    pthread_mutex_unlock(&mx->lock);
 
-    /* Our own cadence jumped => the guest was suspended, not starved. Re-baseline
-     * and give the callback a fresh window to come back on its own; tripping here
-     * would recreate the stream after every background/foreground cycle. */
-    if (!prev_tick || now - prev_tick > DA_FREEZE_GAP_NS)
+    /* Time spent suspended is neither an underrun signal nor quiet playback. */
+    if (reset)
     {
-        mx->wd_last_cb = cb;
-        __atomic_store_n(&mx->last_cb_ns, now, __ATOMIC_SEQ_CST);
-        return;
+        mx->last_xrun = AAudioStream_getXRunCount(aq);
+        mx->last_xrun_ns = now;
+    }
+    else if (update)
+    {
+        mixer_update_buffer(mx, aq, now);
+        if ((da_log || TRACE_ON(directaudio)) && callbacks / 1000 != mx->log_last_cb / 1000)
+        {
+            int32_t cap = AAudioStream_getBufferCapacityInFrames(aq);
+            int32_t xruns = AAudioStream_getXRunCount(aq);
+            int32_t frames = __atomic_load_n(&mx->buffer_frames, __ATOMIC_RELAXED);
+
+            TRACE("mix hb: cb=%u voices=%d buf=%d cap=%d xruns=%d\n", callbacks, voices, frames, cap, xruns);
+            DA_LOG("hb: cb=%u voices=%d buf=%d cap=%d xruns=%d", callbacks, voices, frames, cap, xruns);
+            mx->log_last_cb = callbacks;
+        }
     }
 
-    if (cb != mx->wd_last_cb)   /* callback is alive */
-    {
-        mx->wd_last_cb = cb;
-        return;
-    }
-
-    last_cb = __atomic_load_n(&mx->last_cb_ns, __ATOMIC_SEQ_CST);
-    if (!last_cb || now - last_cb < da_stall_ns) return;
-
-    /* Silent for da_stall_ns with voices playing and no error reported. The
-     * stream cannot be restarted (same rule as a route change) - rebuild it. */
-    __atomic_store_n(&mx->last_cb_ns, now, __ATOMIC_SEQ_CST);  /* arm one shot */
-    mixer_request_reopen(mx, "data callback stalled");
+    pthread_mutex_unlock(&mx->control_lock);
+    if (stalled) mixer_request_reopen(mx, "data callback stalled");
 }
 
 static NTSTATUS unix_timer_loop(void *args)
@@ -2253,7 +2298,7 @@ static NTSTATUS unix_timer_loop(void *args)
 
     while (!__atomic_load_n(&stream->please_quit, __ATOMIC_SEQ_CST))
     {
-        mixer_watchdog(&g_mixer);
+        mixer_tick(&g_mixer);
 
         if (stream->event)
             NtSetEvent(stream->event, NULL);
@@ -2465,6 +2510,7 @@ static NTSTATUS unix_get_capture_buffer(void *args)
         *params->data = stream->local_buffer + stream->lcl_offs_frames * stream->fmt->nBlockAlign;
 
     stream->getbuf_last = *params->frames = stream->period_frames;
+    stream->capture_packet_pending = TRUE;
 
     if (params->devpos)
         *params->devpos = stream->written_frames;
@@ -2507,6 +2553,7 @@ static NTSTATUS unix_release_capture_buffer(void *args)
         params->result = AUDCLNT_E_INVALID_SIZE;
     else
     {
+        stream->capture_packet_pending = FALSE;
         stream->written_frames += params->done;
         stream->held_frames -= params->done;
         stream->lcl_offs_frames += params->done;
@@ -2590,7 +2637,9 @@ static NTSTATUS unix_is_started(void *args)
     struct is_started_params *params = args;
     struct directaudio_stream *stream = handle_get_stream(params->stream);
 
+    pthread_mutex_lock(&stream->lock);
     params->result = stream->playing ? S_OK : S_FALSE;
+    pthread_mutex_unlock(&stream->lock);
     return STATUS_SUCCESS;
 }
 
